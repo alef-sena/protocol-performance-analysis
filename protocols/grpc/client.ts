@@ -3,6 +3,7 @@ import path from 'path';
 
 import * as grpc from '@grpc/grpc-js';
 import * as protoLoader from '@grpc/proto-loader';
+import { ConcurrencyTracker } from '../common/concurrency-tracker';
 
 const TARGET = process.env.TARGET || 'grpc-server:50051';
 
@@ -48,6 +49,7 @@ const results: {
 	latencyMs: number;
 	statusCode: number;
 }[] = [];
+const concurrencyTracker = new ConcurrencyTracker();
 
 function waitForConnection(): Promise<void> {
 	return new Promise((resolve, reject) => {
@@ -100,6 +102,7 @@ async function sendRequest(
 			const startTime = Date.now();
 
 			const startHr = process.hrtime.bigint();
+			concurrencyTracker.requestStarted(startHr);
 
 			client.SendMessage(
 				{
@@ -113,6 +116,7 @@ async function sendRequest(
 
 					const endTime = Date.now();
 					const endHr = process.hrtime.bigint();
+					concurrencyTracker.requestFinished(endHr);
 
 					const responseIdMatches = !error && response?.id === id;
 
@@ -131,29 +135,39 @@ async function sendRequest(
 	);
 }
 
-async function runAll() {
-	await waitForConnection();
+async function runRequestsContinuously() {
+	let nextRequestId = 1;
+	const workerCount = Math.min(CONCURRENCY, TOTAL_REQUESTS);
 
-	const testStartTime = Date.now();
-
-	const executing: Promise<void>[] = [];
-
-	for (let i = 1; i <= TOTAL_REQUESTS; i++) {
-		const promise = sendRequest(i);
-
-		executing.push(promise);
-
-		if (executing.length >= CONCURRENCY) {
-			await Promise.all(executing);
-			executing.length = 0;
+	async function worker() {
+		while (nextRequestId <= TOTAL_REQUESTS) {
+			const requestId = nextRequestId++;
+			await sendRequest(requestId);
 		}
 	}
 
-	if (executing.length > 0) {
-		await Promise.all(executing);
+	await Promise.all(
+		Array.from({ length: workerCount }, () => worker())
+	);
+}
+
+async function runAll() {
+	if (TOTAL_REQUESTS <= 0 || CONCURRENCY <= 0) {
+		throw new Error('TOTAL_REQUESTS e CONCURRENCY devem ser maiores que zero');
 	}
 
+	await waitForConnection();
+
+	const testStartTime = Date.now();
+	const testStartHr = process.hrtime.bigint();
+	concurrencyTracker.startMeasurement(testStartHr);
+
+	await runRequestsContinuously();
+
 	const testEndTime = Date.now();
+	const concurrencySummary = concurrencyTracker.finishMeasurement(
+		process.hrtime.bigint()
+	);
 	const totalExecutionTimeMs = testEndTime - testStartTime;
 
 	const successfulRequests = results.filter(r => r.statusCode === 200).length;
@@ -188,6 +202,7 @@ async function runAll() {
 		failedRequests,
 
 		throughputReqPerSec,
+		...concurrencySummary,
 
 		averageLatencyMs,
 			minLatencyMs: latencyBounds.min,

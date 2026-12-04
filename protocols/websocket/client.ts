@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import WebSocket from 'ws';
+import { ConcurrencyTracker } from '../common/concurrency-tracker';
 
 const TARGET = process.env.TARGET || 'ws://websocket-server:3000';
 const PAYLOAD_SIZE = parseInt(process.env.PAYLOAD_KB || '1') * 1024;
@@ -17,6 +18,7 @@ const results: {
 	latencyMs: number;
 	statusCode: number;
 }[] = [];
+const concurrencyTracker = new ConcurrencyTracker();
 
 const socket = new WebSocket(TARGET);
 
@@ -61,6 +63,7 @@ async function sendRequest(
 		const startTime = Date.now();
 
 		const startHr = process.hrtime.bigint();
+		concurrencyTracker.requestStarted(startHr);
 
 		const payload = JSON.stringify({
 			id,
@@ -70,6 +73,7 @@ async function sendRequest(
 		const timeout = setTimeout(() => {
 			const endTime = Date.now();
 			const endHr = process.hrtime.bigint();
+			concurrencyTracker.requestFinished(endHr);
 
 			results.push({
 				request: id,
@@ -99,21 +103,37 @@ async function sendRequest(
 	});
 }
 
-async function runAll() {
+async function runRequestsContinuously() {
+	let nextRequestId = 1;
+	const workerCount = Math.min(CONCURRENCY, TOTAL_REQUESTS);
 
-	const testStartTime = Date.now();
-
-	for ( let i = 1; i <= TOTAL_REQUESTS; i += CONCURRENCY ) {
-		const batch: number[] = [];
-
-		for ( let j = i; j < i + CONCURRENCY && j <= TOTAL_REQUESTS; j++ ) {
-			batch.push(j);
+	async function worker() {
+		while (nextRequestId <= TOTAL_REQUESTS) {
+			const requestId = nextRequestId++;
+			await sendRequest(requestId);
 		}
-
-		await Promise.all(batch.map(sendRequest));
 	}
 
+	await Promise.all(
+		Array.from({ length: workerCount }, () => worker())
+	);
+}
+
+async function runAll() {
+	if (TOTAL_REQUESTS <= 0 || CONCURRENCY <= 0) {
+		throw new Error('TOTAL_REQUESTS e CONCURRENCY devem ser maiores que zero');
+	}
+
+	const testStartTime = Date.now();
+	const testStartHr = process.hrtime.bigint();
+	concurrencyTracker.startMeasurement(testStartHr);
+
+	await runRequestsContinuously();
+
 	const testEndTime = Date.now();
+	const concurrencySummary = concurrencyTracker.finishMeasurement(
+		process.hrtime.bigint()
+	);
 
 	const totalExecutionTimeMs = testEndTime - testStartTime;
 
@@ -162,6 +182,7 @@ async function runAll() {
 		failedRequests,
 
 		throughputReqPerSec,
+		...concurrencySummary,
 
 		averageLatencyMs,
 		minLatencyMs: latencyBounds.min,
@@ -202,6 +223,7 @@ socket.on('message', (data) => {
 
 	const endTime = Date.now();
 	const endHr = process.hrtime.bigint();
+	concurrencyTracker.requestFinished(endHr);
 
 	results.push({
 		request: response.id,

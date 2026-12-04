@@ -2,6 +2,7 @@ import { spawn, spawnSync, execSync } from 'child_process';
 import http from 'http';
 import path from 'path';
 import fs from 'fs';
+import { randomBytes } from 'crypto';
 
 const PROTOCOLS: Protocol[] = [
 	'http',
@@ -50,85 +51,121 @@ type ContainerStatsSample = {
 	timestamp: number;
 	cpuPercent: number;
 	memoryMB: number;
+	elapsedMs: number;
+	intervalSincePreviousMs: number | null;
 };
 
 function sleep(ms: number) {
 	return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function collectContainerStats(
-	containerName: string,
-	intervalMs: number,
-	collectingFlag: () => boolean
-): Promise<any[]> {
-	const stats: ContainerStatsSample[] = [];
-
-	// Discard the first docker stats read because it is often affected by
-	// container-start accounting instead of the steady test interval.
-	readContainerStats(containerName);
-	await sleep(0);
-
-	while (collectingFlag()) {
-		const sample = readContainerStats(containerName);
-
-		if (sample) {
-			stats.push(sample);
-		}
-
-		await sleep(intervalMs);
-	}
-
-	return stats;
+function createSeededRandom(seed: number): () => number {
+	let state = seed >>> 0;
+	return () => {
+		state = (Math.imul(1664525, state) + 1013904223) >>> 0;
+		return state / 0x100000000;
+	};
 }
 
-function readContainerStats(
-	containerName: string
-): ContainerStatsSample | null {
-	try {
-		const output = execSync(
-			`docker stats --no-stream --format "{{.CPUPerc}};{{.MemUsage}}" ${containerName}`
-		)
-			.toString()
-			.trim();
-
-		const [cpuText, memoryText] = output.split(';');
-
-		const cpuPercent = parseFloat(
-			cpuText.replace('%', '').replace(',', '.')
-		);
-
-		const memoryUsed = memoryText.split('/')[0].trim();
-
-		let memoryMB = 0;
-
-		if (memoryUsed.endsWith('MiB')) {
-			memoryMB = parseFloat(memoryUsed.replace('MiB', ''));
-		} else if (memoryUsed.endsWith('GiB')) {
-			memoryMB =
-				parseFloat(memoryUsed.replace('GiB', '')) * 1024;
-		} else if (memoryUsed.endsWith('KiB')) {
-			memoryMB =
-				parseFloat(memoryUsed.replace('KiB', '')) / 1024;
-		} else if (memoryUsed.endsWith('B')) {
-			memoryMB =
-				parseFloat(memoryUsed.replace('B', '')) /
-				1024 /
-				1024;
-		}
-
-		return {
-			timestamp: Date.now(),
-			cpuPercent,
-			memoryMB,
-		};
-	} catch (error) {
-		console.error(
-			`Erro ao coletar métricas do container ${containerName}:`,
-			error
-		);
-
-		return null;
+function shuffledProtocols(
+	protocols: Protocol[],
+	random: () => number
+): Protocol[] {
+	const shuffled = [...protocols];
+	for (let index = shuffled.length - 1; index > 0; index--) {
+		const swapIndex = Math.floor(random() * (index + 1));
+		[shuffled[index], shuffled[swapIndex]] = [
+			shuffled[swapIndex],
+			shuffled[index]
+		];
 	}
+	return shuffled;
+}
+
+async function collectContainerStats(
+	containerName: string,
+	collectingFlag: () => boolean,
+	startedAt: number
+): Promise<ContainerStatsSample[]> {
+	return new Promise((resolve) => {
+		const stats: ContainerStatsSample[] = [];
+		let previousSampleAt: number | null = null;
+		let pendingText = '';
+		let stopped = false;
+		let forceKillTimer: NodeJS.Timeout | undefined;
+		const child = spawn('docker', [
+			'stats',
+			'--format',
+			'{{.CPUPerc}};{{.MemUsage}}',
+			containerName
+		], { stdio: ['ignore', 'pipe', 'pipe'] });
+		child.stdout.setEncoding('utf8');
+		child.stderr.setEncoding('utf8');
+		child.stderr.on('data', chunk => console.error(String(chunk).trim()));
+		child.stdout.on('data', chunk => {
+			// docker stats renders a live terminal view even when stdout is piped.
+			// Treat ANSI control sequences as row boundaries so each formatted
+			// sample reaches the parser without cursor-control bytes attached.
+			pendingText += String(chunk).replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '\n');
+			const lines = pendingText.split(/\r?\n/);
+			pendingText = lines.pop() || '';
+			for (const line of lines) {
+				if (!collectingFlag() || !line.trim()) continue;
+				const sample = parseContainerStatsLine(line);
+				if (!sample) continue;
+				// The Docker stats TTY renderer can emit the same refreshed row
+				// twice. Both arrive in the same millisecond; keep one observation.
+				if (sample.timestamp === previousSampleAt) continue;
+				sample.elapsedMs = sample.timestamp - startedAt;
+				sample.intervalSincePreviousMs = previousSampleAt === null
+					? null
+					: sample.timestamp - previousSampleAt;
+				stats.push(sample);
+				previousSampleAt = sample.timestamp;
+			}
+		});
+		const stop = () => {
+			if (!collectingFlag() && !stopped) {
+				stopped = true;
+				child.kill('SIGTERM');
+				forceKillTimer = setTimeout(() => {
+					if (child.exitCode === null && child.signalCode === null) {
+						child.kill('SIGKILL');
+					}
+				}, 2000);
+			}
+		};
+		const stopTimer = setInterval(stop, 100);
+		child.on('error', error => {
+			console.error(`Erro ao coletar métricas do container ${containerName}:`, error);
+		});
+		child.on('close', () => {
+			clearInterval(stopTimer);
+			if (forceKillTimer) clearTimeout(forceKillTimer);
+			resolve(stats);
+		});
+	});
+}
+
+function parseContainerStatsLine(line: string): ContainerStatsSample | null {
+	const [cpuText, memoryText] = line.trim().split(';');
+	if (!cpuText || !memoryText) return null;
+	const cpuPercent = parseFloat(cpuText.replace('%', '').replace(',', '.'));
+	const memoryUsed = memoryText.split('/')[0].trim();
+	const value = parseFloat(memoryUsed.replace(',', '.'));
+	let memoryMB = 0;
+	if (memoryUsed.endsWith('GiB')) memoryMB = value * 1024;
+	else if (memoryUsed.endsWith('MiB')) memoryMB = value;
+	else if (memoryUsed.endsWith('KiB')) memoryMB = value / 1024;
+	else if (memoryUsed.endsWith('B')) memoryMB = value / 1024 / 1024;
+	if (!Number.isFinite(cpuPercent) || !Number.isFinite(memoryMB)) return null;
+	return {
+		timestamp: Date.now(),
+		cpuPercent,
+		memoryMB,
+		elapsedMs: 0,
+		intervalSincePreviousMs: null
+	};
 }
 
 function runDockerComposeUp(protocol: Protocol): Promise<void> {
@@ -162,7 +199,7 @@ function runDockerComposeUp(protocol: Protocol): Promise<void> {
 
 function buildDockerImages(quiet = true): Promise<void> {
 	return new Promise((resolve, reject) => {
-		console.log('Construindo imagens Docker antes da execução...');
+		console.log('Construindo imagens Docker antes da execução. Aguarde...');
 
 		const args = [
 			'compose',
@@ -359,7 +396,8 @@ function runClientContainer(
 	concurrency: number,
 	requestTimeoutMs: number,
 	requestResultsPathContainer: string,
-	protocol: Protocol
+	protocol: Protocol,
+	requireFullSuccess = false
 ): Promise<void> {
 	return new Promise((resolve, reject) => {
 
@@ -391,6 +429,23 @@ function runClientContainer(
 
 		child.on('close', (code) => {
 			if (code === 0) {
+				if (requireFullSuccess) {
+					const auditScript = [
+						`const r = require(${JSON.stringify(requestResultsPathContainer)});`,
+						`if (r.totalRequests !== ${requests} || r.successfulRequests !== ${requests} || r.failedRequests !== 0) process.exit(1);`
+					].join(' ');
+					const audit = spawnSync('docker', [
+						'exec',
+						PROTOCOL_CONFIG[protocol].clientContainerName,
+						'node',
+						'-e',
+						auditScript
+					], { stdio: 'inherit' });
+					if (audit.status !== 0) {
+						reject(new Error(`Warm-up ${protocol} incompleto ou com falhas`));
+						return;
+					}
+				}
 				resolve();
 			} else {
 				reject(
@@ -452,10 +507,55 @@ async function cleanDataDirectories() {
 	console.log('Diretórios limpos.\n');
 }
 
+function pruneUnusedScenarioDirectories(
+	parentDirectory: string,
+	activeScenarios: Set<string>
+) {
+	if (!fs.existsSync(parentDirectory)) return;
+
+	for (const entry of fs.readdirSync(parentDirectory, { withFileTypes: true })) {
+		if (
+			!entry.isDirectory() ||
+			!/^\d+req-\d+kb-\d+conc$/.test(entry.name) ||
+			activeScenarios.has(entry.name)
+		) {
+			continue;
+		}
+
+		const scenarioPath = path.join(parentDirectory, entry.name);
+		fs.rmSync(scenarioPath, { recursive: true, force: true });
+		console.log(`Cenário fora do workload removido: ${scenarioPath}`);
+	}
+}
+
+function pruneUnusedScenarios(workloadConfig: WorkLoad) {
+	const activeScenarios = new Set(
+		workloadConfig.map(({ requests, payloadKB, concurrency = 1 }) =>
+			`${requests}req-${payloadKB}kb-${concurrency}conc`
+		)
+	);
+	const processedDir = path.resolve(__dirname, '../data/processed');
+
+	pruneUnusedScenarioDirectories(RAW_DATA_DIR, activeScenarios);
+	for (const relativeDir of [
+		'aggregates',
+		'runs',
+		'comparisons/scenarios',
+		'comparisons/runs'
+	]) {
+		pruneUnusedScenarioDirectories(
+			path.join(processedDir, relativeDir),
+			activeScenarios
+		);
+	}
+}
+
 async function orchestrate() {
 	const settingsPath = path.resolve(__dirname,'../config/test-settings.json');
 
 	const testSettings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+	const workloadPath = path.resolve(__dirname,'../config/workload.json');
+	const workloadConfig = JSON.parse(fs.readFileSync(workloadPath, 'utf-8'));
 
 	if (testSettings.cleanupBeforeRun === true) {
 		await cleanDataDirectories()
@@ -467,13 +567,17 @@ async function orchestrate() {
 		fs.mkdirSync(path.resolve(__dirname, '../data/processed'), {
 			recursive: true
 		});
+
+		if (testSettings.removeUnusedScenariosBeforeRun === true) {
+			pruneUnusedScenarios(workloadConfig);
+		}
 	}
 
 	const repetitions = testSettings.repetitions || 1;
 
-	const resourceCollectionIntervalMs = testSettings.resourceCollectionIntervalMs || 1000;
-
 	const waitAfterStartupMs = testSettings.waitAfterStartupMs || 0;
+	const warmupRequests = testSettings.warmupRequests || 0;
+	const waitAfterWarmupMs = testSettings.waitAfterWarmupMs || 0;
 
 	const requestTimeoutMs = testSettings.requestTimeoutMs || 5000;
 
@@ -481,9 +585,27 @@ async function orchestrate() {
 		await buildDockerImages(testSettings.quietDockerBuild !== false);
 	}
 
-	const workloadPath = path.resolve(__dirname,'../config/workload.json');
-
-	const workloadConfig = JSON.parse(fs.readFileSync(workloadPath, 'utf-8'));
+	const protocolOrderSeed = Number.isInteger(testSettings.protocolOrderSeed)
+		? testSettings.protocolOrderSeed >>> 0
+		: randomBytes(4).readUInt32BE(0);
+	const random = createSeededRandom(protocolOrderSeed);
+	const protocolOrderLog: {
+		scenario: string;
+		run: number;
+		order: Protocol[];
+	}[] = [];
+	const experimentMetadataPath = path.join(RAW_DATA_DIR, 'experiment-metadata.json');
+	const experimentMetadata = {
+		generatedAt: new Date().toISOString(),
+		protocolOrderSeed,
+		randomizeProtocolOrder: testSettings.randomizeProtocolOrder !== false,
+		warmupRequests,
+		waitAfterStartupMs,
+		waitAfterWarmupMs,
+		resourceSamplingMode: 'docker-stats-stream; interval recorded per sample',
+		protocolOrders: protocolOrderLog
+	};
+	fs.writeFileSync(experimentMetadataPath, JSON.stringify(experimentMetadata, null, 2));
 
 	console.log('\nCargas de trabalho identificadas:\n');
 
@@ -497,9 +619,14 @@ async function orchestrate() {
 		} = workload;
 
 		for (let run = 1; run <= repetitions; run++) {
+			const scenarioName = `${requests}req-${payloadKB}kb-${concurrency}conc`;
+			const runProtocols = testSettings.randomizeProtocolOrder === false
+				? [...PROTOCOLS]
+				: shuffledProtocols(PROTOCOLS, random);
+			protocolOrderLog.push({ scenario: scenarioName, run, order: runProtocols });
+			fs.writeFileSync(experimentMetadataPath, JSON.stringify(experimentMetadata, null, 2));
 
-			for (const protocol of PROTOCOLS) {
-				const scenarioName = `${requests}req-${payloadKB}kb-${concurrency}conc`;
+			for (const protocol of runProtocols) {
 				const runName = `run-${run}`;
 				const scenarioDir = path.join(RAW_DATA_DIR,scenarioName,runName,protocol);
 
@@ -514,6 +641,8 @@ async function orchestrate() {
 				);
 
 				const resourceUsagePath = path.join(scenarioDir,'resource-usage.json');
+				let collecting = false;
+				let statsPromise: Promise<ContainerStatsSample[]> | undefined;
 
 				try {
 					console.log(`\n[RUN ${run}/${repetitions}] ${scenarioName}`);
@@ -528,11 +657,32 @@ async function orchestrate() {
 						await sleep(waitAfterStartupMs);
 					}
 
+					if (warmupRequests > 0) {
+						console.log(`Executando warm-up de ${warmupRequests} operações fora da medição...`);
+						await runClientContainer(
+							warmupRequests,
+							payloadKB,
+							concurrency,
+							requestTimeoutMs,
+							`/tmp/protocol-warmup-${protocol}.json`,
+							protocol,
+							true
+						);
+						if (waitAfterWarmupMs > 0) {
+							await sleep(waitAfterWarmupMs);
+						}
+					}
+
 					console.log(`Executando teste: [${requests} requisições, ${payloadKB} KB, concorrência ${concurrency}]. Aguarde...`);
 
-					let collecting = true;
+					collecting = true;
 					const collectingFlag = () => collecting;
-					const statsPromise = collectContainerStats(PROTOCOL_CONFIG[protocol].serverContainerName, resourceCollectionIntervalMs, collectingFlag);
+					const measurementStartedAt = Date.now();
+					statsPromise = collectContainerStats(
+						PROTOCOL_CONFIG[protocol].serverContainerName,
+						collectingFlag,
+						measurementStartedAt
+					);
 
 					await runClientContainer(requests, payloadKB, concurrency, requestTimeoutMs, requestResultsPathContainer, protocol);
 
@@ -540,15 +690,15 @@ async function orchestrate() {
 
 					collecting = false;
 
-					const metrics = await statsPromise;
-
-					fs.writeFileSync(resourceUsagePath,JSON.stringify(metrics, null, 2));
-
-					console.log(`Uso de recursos computacionais salvo em ${resourceUsagePath}`);
-
 				} catch (err) {
 					console.error(`Erro durante ${runName}:`,err);
 				} finally {
+					collecting = false;
+					if (statsPromise) {
+						const metrics = await statsPromise;
+						fs.writeFileSync(resourceUsagePath, JSON.stringify(metrics, null, 2));
+						console.log(`Uso de recursos computacionais salvo em ${resourceUsagePath}`);
+					}
 					cleanupDocker();
 				}
 			}

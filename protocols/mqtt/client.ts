@@ -1,6 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import mqtt from 'mqtt';
+import { ConcurrencyTracker } from '../common/concurrency-tracker';
 
 const BROKER_URL = process.env.TARGET || 'mqtt://mqtt-broker:1883';
 const PAYLOAD_SIZE = parseInt(process.env.PAYLOAD_KB || '1') * 1024;
@@ -30,6 +31,7 @@ type PendingRequest = {
 
 const results: RequestResult[] = [];
 const pendingRequests = new Map<number, PendingRequest>();
+const concurrencyTracker = new ConcurrencyTracker();
 
 function percentile(values: number[], p: number): number {
 	const sorted = [...values].sort((a, b) => a - b);
@@ -99,6 +101,7 @@ client.on('message', (topic, message) => {
 
 	const endTime = Date.now();
 	const endHr = process.hrtime.bigint();
+	concurrencyTracker.requestFinished(endHr);
 
 	results.push({
 		request: data.id,
@@ -116,13 +119,16 @@ function sendRequest(id: number): Promise<void> {
 	return new Promise((resolve) => {
 		const startTime = Date.now();
 		const startHr = process.hrtime.bigint();
+		concurrencyTracker.requestStarted(startHr);
 
 		const timeout = setTimeout(() => {
+			const endHr = process.hrtime.bigint();
+			concurrencyTracker.requestFinished(endHr);
 			results.push({
 				request: id,
 				startTime,
 				endTime: Date.now(),
-				latencyMs: REQUEST_TIMEOUT_MS,
+				latencyMs: Number(endHr - startHr) / 1_000_000,
 				statusCode: 0
 			});
 
@@ -142,13 +148,19 @@ function sendRequest(id: number): Promise<void> {
 			JSON.stringify({ id, message: PAYLOAD }),
 			(err) => {
 				if (err) {
+					if (!pendingRequests.has(id)) {
+						return;
+					}
+
 					clearTimeout(timeout);
+					const endHr = process.hrtime.bigint();
+					concurrencyTracker.requestFinished(endHr);
 
 					results.push({
 						request: id,
 						startTime,
 						endTime: Date.now(),
-						latencyMs: 0,
+						latencyMs: Number(endHr - startHr) / 1_000_000,
 						statusCode: 0
 					});
 
@@ -160,29 +172,39 @@ function sendRequest(id: number): Promise<void> {
 	});
 }
 
-async function runAll() {
-	await waitForConnection();
+async function runRequestsContinuously() {
+	let nextRequestId = 1;
+	const workerCount = Math.min(CONCURRENCY, TOTAL_REQUESTS);
 
-	const testStartTime = Date.now();
-
-	const executing: Promise<void>[] = [];
-
-	for (let i = 1; i <= TOTAL_REQUESTS; i++) {
-		const promise = sendRequest(i);
-
-		executing.push(promise);
-
-		if (executing.length >= CONCURRENCY) {
-			await Promise.all(executing);
-			executing.length = 0;
+	async function worker() {
+		while (nextRequestId <= TOTAL_REQUESTS) {
+			const requestId = nextRequestId++;
+			await sendRequest(requestId);
 		}
 	}
 
-	if (executing.length > 0) {
-		await Promise.all(executing);
+	await Promise.all(
+		Array.from({ length: workerCount }, () => worker())
+	);
+}
+
+async function runAll() {
+	if (TOTAL_REQUESTS <= 0 || CONCURRENCY <= 0) {
+		throw new Error('TOTAL_REQUESTS e CONCURRENCY devem ser maiores que zero');
 	}
 
+	await waitForConnection();
+
+	const testStartTime = Date.now();
+	const testStartHr = process.hrtime.bigint();
+	concurrencyTracker.startMeasurement(testStartHr);
+
+	await runRequestsContinuously();
+
 	const testEndTime = Date.now();
+	const concurrencySummary = concurrencyTracker.finishMeasurement(
+		process.hrtime.bigint()
+	);
 	const totalExecutionTimeMs = testEndTime - testStartTime;
 
 	const successfulRequests = results.filter((r) => r.statusCode === 200).length;
@@ -221,6 +243,7 @@ async function runAll() {
 		failedRequests,
 
 		throughputReqPerSec,
+		...concurrencySummary,
 
 		averageLatencyMs,
 		minLatencyMs: latencyBounds.min,

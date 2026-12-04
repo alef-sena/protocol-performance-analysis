@@ -1,6 +1,7 @@
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
+import { ConcurrencyTracker } from '../common/concurrency-tracker';
 
 const HOST = process.env.TARGET?.split(':')[0] || 'localhost';
 const PORT = Number(process.env.TARGET?.split(':')[1]) || 3000;
@@ -23,12 +24,14 @@ const results: {
 	latencyMs: number;
 	statusCode: number;
 }[] = [];
+const concurrencyTracker = new ConcurrencyTracker();
 
 let completedRequests = 0;
 
 async function sendRequest(i: number): Promise<void> {
 	const startTimestamp = Date.now();
 	const startHr = process.hrtime.bigint();
+	concurrencyTracker.requestStarted(startHr);
 	const requestBody = JSON.stringify({
 		id: i,
 		message: PAYLOAD
@@ -70,6 +73,7 @@ async function sendRequest(i: number): Promise<void> {
 
 					const endHr = process.hrtime.bigint();
 					const endTimestamp = Date.now();
+					concurrencyTracker.requestFinished(endHr);
 
 					const latencyMs =
 						Number(endHr - startHr) / 1_000_000;
@@ -97,6 +101,7 @@ async function sendRequest(i: number): Promise<void> {
 		request.on('error', (error: any) => {
 			const endHr = process.hrtime.bigint();
 			const endTimestamp = Date.now();
+			concurrencyTracker.requestFinished(endHr);
 
 			const latencyMs =
 				Number(endHr - startHr) / 1_000_000;
@@ -128,8 +133,20 @@ async function sendRequest(i: number): Promise<void> {
 	});
 }
 
-async function runBatch(batch: number[]) {
-	await Promise.all(batch.map(sendRequest));
+async function runRequestsContinuously() {
+	let nextRequestId = 1;
+	const workerCount = Math.min(CONCURRENCY, TOTAL_REQUESTS);
+
+	async function worker() {
+		while (nextRequestId <= TOTAL_REQUESTS) {
+			const requestId = nextRequestId++;
+			await sendRequest(requestId);
+		}
+	}
+
+	await Promise.all(
+		Array.from({ length: workerCount }, () => worker())
+	);
 }
 
 function percentile(values: number[], p: number): number {
@@ -151,23 +168,20 @@ function minMax(values: number[]): { min: number; max: number } {
 }
 
 async function runAll() {
-	const testStartTime = Date.now();
-
-	for (let i = 1; i <= TOTAL_REQUESTS; i += CONCURRENCY) {
-		const batch: number[] = [];
-
-		for (
-			let j = i;
-			j < i + CONCURRENCY && j <= TOTAL_REQUESTS;
-			j++
-		) {
-			batch.push(j);
-		}
-
-		await runBatch(batch);
+	if (TOTAL_REQUESTS <= 0 || CONCURRENCY <= 0) {
+		throw new Error('TOTAL_REQUESTS e CONCURRENCY devem ser maiores que zero');
 	}
 
+	const testStartTime = Date.now();
+	const testStartHr = process.hrtime.bigint();
+	concurrencyTracker.startMeasurement(testStartHr);
+
+	await runRequestsContinuously();
+
 	const testEndTime = Date.now();
+	const concurrencySummary = concurrencyTracker.finishMeasurement(
+		process.hrtime.bigint()
+	);
 
 	const totalExecutionTimeMs = testEndTime - testStartTime;
 
@@ -218,6 +232,7 @@ async function runAll() {
 		failedRequests,
 
 		throughputReqPerSec,
+		...concurrencySummary,
 
 		averageLatencyMs,
 		minLatencyMs: latencyBounds.min,
