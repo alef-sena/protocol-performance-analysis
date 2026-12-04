@@ -1,9 +1,13 @@
 {
-  "repetitions": 2,
-  "resourceCollectionIntervalMs": 200,
+  "repetitions": 10,
   "cleanupBeforeRun": true,
+  "removeUnusedScenariosBeforeRun": true,
   "buildImagesBeforeRun": true,
   "quietDockerBuild": true,
   "waitAfterStartupMs": 2000,
+  "warmupRequests": 1000,
+  "waitAfterWarmupMs": 1000,
+  "randomizeProtocolOrder": true,
+  "protocolOrderSeed": 20261022,
   "requestTimeoutMs": 5000
 }
